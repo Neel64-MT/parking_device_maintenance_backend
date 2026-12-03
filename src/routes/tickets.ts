@@ -13,6 +13,85 @@ import {
 import { isTicketPrivilegedRole } from '../lib/ticket-access.js'
 import { nextPublicId } from '../lib/ids.js'
 import { deviceDisplayId, deviceLookupWhere } from '../lib/device-ref.js'
+
+const TICKET_LIST_SORT_KEYS = [
+  'ticket',
+  'slotLabel',
+  'road',
+  'issueReported',
+  'issueFound',
+  'person',
+  'time',
+  'updates',
+  'daysOpen',
+  'daysAfterClose',
+  'status',
+] as const
+
+type TicketListSortKey = (typeof TICKET_LIST_SORT_KEYS)[number]
+
+/** Natural Slot Label key (3-2 < 3-12); blank labels stay last regardless of dir. */
+function naturalSlotLabelKey(labelExpr: string) {
+  return `(SELECT string_agg(CASE WHEN m.part[1] ~ '^[0-9]+$' THEN lpad(m.part[1], 20, '0') ELSE m.part[1] END, '' ORDER BY m.ord)
+        FROM regexp_matches(${labelExpr}, '[0-9]+|[^0-9]+', 'g') WITH ORDINALITY AS m(part, ord))`
+}
+
+/**
+ * All tickets list ORDER BY. Default (no sort, no device): Slot Label ASC natural.
+ * Slot View (`device` set, no sort): raised_at DESC. Unknown keys never reach here (zod).
+ */
+function ticketListOrderBy(opts: {
+  sort?: TicketListSortKey
+  dir?: 'asc' | 'desc'
+  tab?: 'open' | 'urp' | 'cls'
+  device?: string
+}): string {
+  const dirSql = opts.dir === 'desc' ? 'DESC' : 'ASC'
+  const tie = `t.public_id ${dirSql}`
+
+  if (!opts.sort) {
+    if (opts.device) return `ORDER BY t.raised_at DESC, t.public_id DESC`
+    const label = 'd.slot_number'
+    return `ORDER BY (${label} = ''), ${naturalSlotLabelKey(label)} ASC, ${label} ASC, t.public_id ASC`
+  }
+
+  if (opts.sort === 'slotLabel') {
+    const label = 'd.slot_number'
+    return `ORDER BY (${label} = ''), ${naturalSlotLabelKey(label)} ${dirSql}, ${label} ${dirSql}, ${tie}`
+  }
+
+  const personExpr =
+    opts.tab === 'urp'
+      ? 'assigned_to_name'
+      : opts.tab === 'cls'
+        ? 'closed_by_name'
+        : 'raised_by_name'
+  const timeExpr =
+    opts.tab === 'urp' ? 'last_update_at' : opts.tab === 'cls' ? 't.closed_at' : 't.raised_at'
+  const statusExpr = `CASE
+    WHEN t.assignee_id IS NOT NULL AND t.status IN ('Open', 'New') THEN 'Under repair'
+    WHEN t.status = 'New' THEN 'Open'
+    ELSE t.status
+  END`
+  const daysOpenExpr = `EXTRACT(EPOCH FROM (COALESCE(t.closed_at, NOW()) - t.raised_at))`
+  const daysAfterCloseExpr = `EXTRACT(EPOCH FROM (NOW() - t.closed_at))`
+
+  const exprBySort: Record<Exclude<TicketListSortKey, 'slotLabel'>, string> = {
+    ticket: 't.public_id',
+    road: 'r.name',
+    issueReported: 'COALESCE(rs.name, t.description)',
+    issueFound: 'COALESCE(fs.name, \'\')',
+    person: personExpr,
+    time: timeExpr,
+    updates: 'updates',
+    daysOpen: daysOpenExpr,
+    daysAfterClose: daysAfterCloseExpr,
+    status: statusExpr,
+  }
+
+  const expr = exprBySort[opts.sort]
+  return `ORDER BY ${expr} ${dirSql} NULLS LAST, ${tie}`
+}
 import { limitSchema, pageSchema, paginationMeta, sqlOffset } from '../lib/pagination.js'
 import { insertEventParts, resolvePartsCost, visitEventCost } from '../lib/parts-cost.js'
 import {
@@ -102,6 +181,9 @@ router.get('/', authorize('All tickets', 'v'), async (req: AuthedRequest, res) =
       age: z.enum(['over3']).optional(),
       /** One slot (Slot View): public_id, UUID or Slot Id, resolved server-side. */
       device: z.string().trim().min(1).optional(),
+      /** Column sort key; omit for default (Slot Label ASC, or raised_at DESC when `device` is set). */
+      sort: z.enum(TICKET_LIST_SORT_KEYS).optional(),
+      dir: z.enum(['asc', 'desc']).optional(),
       page: pageSchema,
       limit: limitSchema,
     })
@@ -251,13 +333,12 @@ router.get('/', authorize('All tickets', 'v'), async (req: AuthedRequest, res) =
                 ORDER BY e.created_at DESC LIMIT 1) AS last_update_at
        ${ticketListJoins}
        ${pageWhereSql}
-       ${
-         // Under repair ("Update" tab) is sorted by the most recent update, latest first;
-         // other tabs stay on raised date. Tickets without an update fall back to raised date.
-         filters.tab === 'urp'
-           ? `ORDER BY last_update_at DESC NULLS LAST, t.raised_at DESC`
-           : `ORDER BY t.raised_at DESC`
-       }
+       ${ticketListOrderBy({
+         sort: filters.sort,
+         dir: filters.dir,
+         tab: filters.tab,
+         device: filters.device,
+       })}
        LIMIT $${pageParams.length - 1} OFFSET $${pageParams.length}`,
       pageParams,
     )
