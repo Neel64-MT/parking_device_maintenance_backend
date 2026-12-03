@@ -175,7 +175,7 @@ The five-field Add Device form (Slot Id, Slot Label, MAC, QR Number, Parking Loc
 
 ### Device list order
 
-`GET /api/devices` and `GET /api/devices/export` both order by **Slot Label ascending** — `DEVICE_LIST_ORDER_BY` = `ORDER BY (slot_number = ''), slot_number, public_id` in `src/routes/devices.ts`. Sorting lives in SQL (not the frontend) so it is correct across `LIMIT/OFFSET` pagination; blank labels sort last and `public_id` is the stable tie-break. Filters, tiles, and the pagination envelope are unchanged. Ticket list order (`raised_at DESC`) is untouched.
+`GET /api/devices` and `GET /api/devices/export` both order by **Slot Label ascending** — `DEVICE_LIST_ORDER_BY` = `ORDER BY (slot_number = ''), slot_number, public_id` in `src/routes/devices.ts`. Sorting lives in SQL (not the frontend) so it is correct across `LIMIT/OFFSET` pagination; blank labels sort last and `public_id` is the stable tie-break. Filters, tiles, and the pagination envelope are unchanged. All tickets list defaults to Slot Label ascending (natural) with optional `sort`/`dir`; Slot View (`device` set) keeps `raised_at DESC` when `sort` is omitted.
 
 Duplicate tickets are detected per issue (Phase 50): one Open reported issue per device + sub-category. DB: `idx_ticket_issues_one_open_issue_per_device` on `ticket_issues(device_id, subcategory_id) WHERE role='reported' AND status='Open'` (replaces `idx_tickets_one_open_per_device`). Raise pre-check (`assertNoOpenIssueConflicts`) + unique-violation → same `OPEN_TICKET_EXISTS` details (`openTicketId`, `issues[]`). A device may hold several open tickets for different issues. Raise only requires the device to resolve (404 otherwise) and to be active (`deleted_at IS NULL`); `slot_identifier`/MAC is optional for manual devices.
 

@@ -276,7 +276,7 @@ ORDER BY (slot_number = ''), slot_number, public_id   -- DEVICE_LIST_ORDER_BY
 - Blank labels sort last; `public_id` is the stable tie-break, so `LIMIT/OFFSET` paging never repeats or skips a row when two labels match.
 - `slot_number` is a plain zero-padded `TEXT` (`S1-001` … `S1-010`, `S2-001`), so plain ascending text order is the expected Slot Label order — no natural-sort helper or extra dependency.
 - The single constant feeds both `GET /api/devices` (paginated) and `GET /api/devices/export`, so the CSV matches the list.
-- Ticket list ordering (`ORDER BY t.raised_at DESC`) is **unchanged** — the ticket list has no Slot Label column and its order is ticket chronology, used by the Open / Closed tabs.
+- All tickets list default ordering is **Slot Label ascending** (natural); clients may pass `sort` + `dir`. Slot View’s device-scoped list (no `sort`) stays `raised_at DESC`.
 
 ## Tickets SQL
 
@@ -284,7 +284,7 @@ ORDER BY (slot_number = ''), slot_number, public_id   -- DEVICE_LIST_ORDER_BY
 2. Aggregate query → tiles + tabCounts (+ `age` on the open / urp counts) + over3Counts  
 3. Page WHERE = base + tab/status SQL (+ `age=over3` on open / urp)  
 4. `COUNT(*)` → `pagination.total`  
-5. `SELECT ... ORDER BY raised_at DESC LIMIT/OFFSET`
+5. `SELECT ... ORDER BY` Slot Label ASC (natural) by default, or `sort`/`dir` allowlist; Slot View without `sort` uses `raised_at DESC`; then `LIMIT/OFFSET`
 
 ## Devices SQL
 
