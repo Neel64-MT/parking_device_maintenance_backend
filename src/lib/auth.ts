@@ -37,10 +37,17 @@ export function omitPasswordHash<T extends Record<string, unknown>>(row: T) {
   return rest
 }
 
-export function signAccessToken(userId: string, jti?: string, passwordVersion = 0) {
+export const BOT_TOKEN_EXPIRES_IN = '24h'
+
+export function signAccessToken(
+  userId: string,
+  jti?: string,
+  passwordVersion = 0,
+  expiresIn: jwt.SignOptions['expiresIn'] = env.JWT_EXPIRES_IN as jwt.SignOptions['expiresIn'],
+) {
   const id = jti || crypto.randomUUID()
   const token = jwt.sign({ sub: userId, jti: id, pv: passwordVersion }, env.JWT_SECRET, {
-    expiresIn: env.JWT_EXPIRES_IN as jwt.SignOptions['expiresIn'],
+    expiresIn,
   })
   return { token, jti: id }
 }

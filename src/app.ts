@@ -19,6 +19,7 @@ import slotViewRouter from './routes/slot-view.js'
 import notificationsRouter from './routes/notifications.js'
 import dashboardRouter from './routes/dashboard.js'
 import reportsRouter from './routes/reports.js'
+import botRouter from './routes/bot.js'
 import uploadsRouter from './routes/uploads.js'
 
 export function createApp() {
@@ -49,6 +50,7 @@ export function createApp() {
   app.use('/api/notifications', notificationsRouter)
   app.use('/api/dashboard', dashboardRouter)
   app.use('/api/reports', reportsRouter)
+  app.use('/api/bot', botRouter)
   app.use('/api/uploads', uploadsRouter)
 
   app.use(notFoundHandler)

@@ -1,5 +1,6 @@
 import { closeDb, query } from './pool.js'
 import { hashPassword } from '../lib/auth.js'
+import { BOT_ACCOUNT, BOT_ROLE_NAME } from '../lib/bot-account.js'
 import { DEFAULT_ROLE_PERMS, SCREENS, codeToFlags } from '../lib/permissions.js'
 
 const DEMO_PASSWORD = 'Password123'
@@ -397,20 +398,24 @@ async function seed() {
     { name: 'Kiran Bhatt', mobile: '9377720914', role: 'Site attendant', roads: ['CG Road'] },
     { name: 'Control Room — Shift A', mobile: '7990011002', role: 'Control room', roads: [] },
     { name: 'Dy. Engineer, AMC', mobile: '9879060013', role: 'AMC officer', roads: [] },
+    { name: BOT_ACCOUNT.fullName, mobile: BOT_ACCOUNT.mobile, role: BOT_ROLE_NAME, roads: [] as string[] },
     { name: 'Sanjay Rathod', mobile: '9687440225', role: 'Technician', roads: ['Sobo – Marigold'], status: 'Inactive' },
   ]
 
   const passwordHash = await hashPassword(DEMO_PASSWORD)
+  const botPasswordHash = await hashPassword(BOT_ACCOUNT.password)
   const userIds: Record<string, string> = {}
   for (const u of users) {
+    const email = u.role === BOT_ROLE_NAME ? BOT_ACCOUNT.email : emailFromName(u.name)
+    const hash = u.role === BOT_ROLE_NAME ? botPasswordHash : passwordHash
     const r = await query<{ id: string }>(
       `INSERT INTO users (full_name, mobile, email, password_hash, role_id, status, last_active_at)
        VALUES ($1,$2,$3,$4,$5,$6, NOW()) RETURNING id`,
       [
         u.name,
         u.mobile,
-        emailFromName(u.name),
-        passwordHash,
+        email,
+        hash,
         roleIds[u.role],
         (u as { status?: string }).status || 'Active',
       ],
