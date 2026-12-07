@@ -1,6 +1,12 @@
 import type { Request, Response, NextFunction } from 'express'
 import { ApiError, handleApiError } from '../lib/api-error.js'
-import { denyToken, isTokenDenied, verifyAccessToken } from '../lib/auth.js'
+import {
+  BOT_TOKEN_AUD,
+  botClientFingerprint,
+  denyToken,
+  isTokenDenied,
+  verifyAccessToken,
+} from '../lib/auth.js'
 import { query } from '../db/pool.js'
 import { isFieldRoleName } from '../lib/permissions.js'
 import type { PermissionFlag, RoadScope, ScreenName } from '../types/api.js'
@@ -124,14 +130,25 @@ export async function requireAuth(req: AuthedRequest, res: Response, next: NextF
     if (!header?.startsWith('Bearer ')) {
       throw new ApiError(401, 'Unauthorized', 'UNAUTHORIZED')
     }
-    const token = header.slice(7)
-    let payload: { sub: string; jti: string; exp: number; iat: number; pv?: number }
+    const token = header.slice(7).trim()
+    if (!token || token.length > 4096) {
+      throw new ApiError(401, 'Unauthorized', 'UNAUTHORIZED')
+    }
+    let payload: ReturnType<typeof verifyAccessToken>
     try {
       payload = verifyAccessToken(token)
     } catch {
       throw new ApiError(401, 'Unauthorized', 'UNAUTHORIZED')
     }
     if (await isTokenDenied(payload.jti)) {
+      throw new ApiError(401, 'Unauthorized', 'UNAUTHORIZED')
+    }
+    const aud = Array.isArray(payload.aud) ? payload.aud[0] : payload.aud
+    const onBotApi = req.originalUrl.startsWith('/api/bot')
+    if (aud === BOT_TOKEN_AUD && !onBotApi) {
+      throw new ApiError(401, 'Unauthorized', 'UNAUTHORIZED')
+    }
+    if (payload.fp && payload.fp !== botClientFingerprint(req.headers['user-agent'])) {
       throw new ApiError(401, 'Unauthorized', 'UNAUTHORIZED')
     }
     req.user = await loadAuthUser(payload.sub, payload.jti, payload.exp, payload.pv ?? 0)

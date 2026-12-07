@@ -12,13 +12,22 @@ if (!fs.existsSync(uploadRoot)) fs.mkdirSync(uploadRoot, { recursive: true })
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, uploadRoot),
   filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname) || '.jpg'
+    const ext =
+      file.mimetype === 'image/png'
+        ? '.png'
+        : file.mimetype === 'image/webp'
+          ? '.webp'
+          : file.mimetype === 'image/gif'
+            ? '.gif'
+            : '.jpg'
     cb(null, `${Date.now()}-${crypto.randomUUID()}${ext}`)
   },
 })
 
+const ALLOWED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
+
 function fileFilter(_req: Request, file: Express.Multer.File, cb: multer.FileFilterCallback) {
-  if (!file.mimetype.startsWith('image/')) {
+  if (!ALLOWED_IMAGE_TYPES.has(file.mimetype)) {
     cb(new ApiError(400, 'Only image uploads are allowed', 'INVALID_FILE'))
     return
   }
