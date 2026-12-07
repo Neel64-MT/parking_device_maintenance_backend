@@ -10,6 +10,7 @@
     "db:migrate": "tsx src/db/migrate.ts",
     "db:seed": "tsx src/db/seed.ts",
     "db:setup": "tsx src/db/migrate.ts && tsx src/db/seed.ts",
+    "db:ensure-bot": "tsx scripts/ensure-bot-user.ts",
     "test:smoke": "tsx scripts/smoke-inprocess.ts",
     "test:smoke:users": "tsx scripts/smoke-users.ts",
     "test:smoke:roles": "tsx scripts/smoke-roles.ts",
@@ -26,7 +27,8 @@
     "test:smoke:notification-prefs": "tsx scripts/smoke-notification-preferences.ts",
     "test:smoke:whatsapp-time": "tsx scripts/smoke-whatsapp-time.ts",
     "test:smoke:eod-report": "tsx scripts/smoke-eod-report.ts",
-    "test:smoke:user-activity": "tsx scripts/smoke-user-activity.ts"
+    "test:smoke:user-activity": "tsx scripts/smoke-user-activity.ts",
+    "test:smoke:bot": "tsx scripts/smoke-bot.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.5.8",
