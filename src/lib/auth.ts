@@ -37,21 +37,64 @@ export function omitPasswordHash<T extends Record<string, unknown>>(row: T) {
   return rest
 }
 
-export function signAccessToken(userId: string, jti?: string, passwordVersion = 0) {
+export const BOT_TOKEN_EXPIRES_IN = '24h'
+export const BOT_TOKEN_AUD = 'bot-api'
+export const TOKEN_ISSUER = 'pdm-api'
+
+let dummyPasswordHash: string | null = null
+
+async function dummyHash() {
+  if (!dummyPasswordHash) dummyPasswordHash = await bcrypt.hash('not-a-real-password', BCRYPT_ROUNDS)
+  return dummyPasswordHash
+}
+
+/** Equalize timing when the account does not exist. */
+export async function dummyPasswordCheck(password: string) {
+  await bcrypt.compare(password, await dummyHash())
+}
+
+export function botClientFingerprint(userAgent: string | undefined) {
+  return crypto
+    .createHmac('sha256', env.JWT_SECRET)
+    .update(`bot-fp:${userAgent || ''}`)
+    .digest('hex')
+    .slice(0, 32)
+}
+
+export type SignAccessTokenOptions = {
+  audience?: string
+  fingerprint?: string
+}
+
+export function signAccessToken(
+  userId: string,
+  jti?: string,
+  passwordVersion = 0,
+  expiresIn: jwt.SignOptions['expiresIn'] = env.JWT_EXPIRES_IN as jwt.SignOptions['expiresIn'],
+  options: SignAccessTokenOptions = {},
+) {
   const id = jti || crypto.randomUUID()
-  const token = jwt.sign({ sub: userId, jti: id, pv: passwordVersion }, env.JWT_SECRET, {
-    expiresIn: env.JWT_EXPIRES_IN as jwt.SignOptions['expiresIn'],
-  })
+  const payload: Record<string, unknown> = { sub: userId, jti: id, pv: passwordVersion }
+  if (options.fingerprint) payload.fp = options.fingerprint
+  const signOpts: jwt.SignOptions = { expiresIn, algorithm: 'HS256' }
+  if (options.audience) {
+    signOpts.audience = options.audience
+    signOpts.issuer = TOKEN_ISSUER
+  }
+  const token = jwt.sign(payload, env.JWT_SECRET, signOpts)
   return { token, jti: id }
 }
 
 export function verifyAccessToken(token: string) {
-  return jwt.verify(token, env.JWT_SECRET) as {
+  return jwt.verify(token, env.JWT_SECRET, { algorithms: ['HS256'] }) as {
     sub: string
     jti: string
     exp: number
     iat: number
     pv?: number
+    aud?: string | string[]
+    fp?: string
+    iss?: string
   }
 }
 
