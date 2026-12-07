@@ -3,21 +3,31 @@ import { ApiError, isUniqueViolation } from './api-error.js'
 import { query, withTransaction } from '../db/pool.js'
 import { assertRoadAccessUnlessFieldWork, hasPermission, type AuthUser } from '../middleware/auth.js'
 import { nextPublicId } from './ids.js'
-import { deviceLookupWhere } from './device-ref.js'
+import { deviceDisplayId, deviceLookupWhere } from './device-ref.js'
 import { insertEventParts, resolvePartsCost, visitEventCost } from './parts-cost.js'
 import {
   appendTicketIssues,
   assertNoOpenIssueConflicts,
   countOpenTicketIssues,
-  issuePairSchema,
+  loadTicketIssues,
   mapIssueApi,
-  normalizeIssueList,
   replaceTicketIssues,
-  resolveIssuePairs,
   resolveIssueSelection,
   resolveOpenTicketIssues,
 } from './ticket-issues.js'
 import { createNewTicketNotifications } from './notifications.js'
+import {
+  issueRefSchema,
+  mapResolveIssues,
+  refsFromLegacyBody,
+  resolveIssueRefSchema,
+  resolveIssueRefs,
+} from './bot-issue-refs.js'
+import { paginationMeta, sqlOffset } from './pagination.js'
+import { escapeIlike, normalizePhotoRefs, stripUnsafeText } from './sanitize.js'
+
+const photosField = z.array(z.string().min(1).max(180)).max(20).default([]).transform(normalizePhotoRefs)
+const textField = (max: number) => z.string().max(max).transform((v) => stripUnsafeText(v, max))
 
 const whatsappAtSchema = z
   .string()
@@ -39,28 +49,30 @@ function updateEventType(updateType: string) {
 
 export const botRaiseSchema = z
   .object({
-    deviceId: z.string().min(1),
-    issues: z.array(issuePairSchema).min(1).optional(),
+    deviceId: z.string().trim().min(1).max(64),
+    issues: z.array(issueRefSchema).min(1).optional(),
     categoryId: z.string().uuid().optional(),
     subCategoryId: z.string().uuid().optional(),
-    description: z.string().optional(),
-    reporterType: z.string().default('Site attendant'),
-    priority: z.string().optional(),
-    photos: z.array(z.string()).default([]),
+    category: z.string().trim().min(1).optional(),
+    sub: z.string().trim().min(1).optional(),
+    description: textField(2000).optional(),
+    reporterType: textField(80).default('Site attendant'),
+    priority: textField(40).optional(),
+    photos: photosField,
     whatsappAt: whatsappAtSchema,
   })
   .superRefine((data, ctx) => {
-    if (!normalizeIssueList(data).length) {
+    if (!refsFromLegacyBody(data).length) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: 'At least one issue is required (issues[] or categoryId + subCategoryId)',
+        message: 'At least one issue is required (issues[] or category + sub / categoryId + subCategoryId)',
         path: ['issues'],
       })
     }
   })
 
 export const botUpdateSchema = z.object({
-  ticketId: z.string().min(1),
+  ticketId: z.string().trim().min(1).max(40),
   updateType: z.enum([
     'Site visit — not resolved',
     'Site visit — resolved',
@@ -68,15 +80,17 @@ export const botUpdateSchema = z.object({
     'Waiting for spare',
     'Waiting for traffic police / AMC',
   ]),
-  issues: z.array(issuePairSchema).min(1).optional(),
+  issues: z.array(issueRefSchema).min(1).optional(),
   categoryId: z.string().uuid().optional(),
   subCategoryId: z.string().uuid().optional(),
-  workDone: z.string().optional(),
-  notFixedReason: z.string().optional(),
-  nextVisitAt: z.string().optional(),
-  cost: z.coerce.number().nonnegative().default(0),
-  parts: z.array(z.string().uuid()).default([]),
-  photos: z.array(z.string()).default([]),
+  category: z.string().trim().min(1).optional(),
+  sub: z.string().trim().min(1).optional(),
+  workDone: textField(4000).optional(),
+  notFixedReason: textField(1000).optional(),
+  nextVisitAt: z.string().max(40).optional(),
+  cost: z.coerce.number().nonnegative().max(10_000_000).default(0),
+  parts: z.array(z.string().uuid()).max(50).default([]),
+  photos: photosField,
   closeTicket: z.boolean().default(false),
   resolveIssueIds: z
     .array(z.string().uuid())
@@ -86,35 +100,39 @@ export const botUpdateSchema = z.object({
     .array(z.string().uuid())
     .default([])
     .transform((ids) => [...new Set(ids)]),
-  addIssues: z.array(issuePairSchema).default([]),
+  /** Resolve some (not all) reported issues. Ticket stays open unless closeTicket is true. */
+  resolveIssues: z.array(resolveIssueRefSchema).default([]),
+  addIssues: z.array(issueRefSchema).default([]),
   whatsappAt: whatsappAtSchema,
 })
 
 export const botCloseSchema = z
   .object({
-    ticketId: z.string().min(1),
-    issues: z.array(issuePairSchema).min(1).optional(),
+    ticketId: z.string().trim().min(1).max(40),
+    issues: z.array(issueRefSchema).min(1).optional(),
     categoryId: z.string().uuid().optional(),
     subCategoryId: z.string().uuid().optional(),
-    workDone: z.string().min(1),
-    parts: z.array(z.string().uuid()).default([]),
-    photos: z.array(z.string()).default([]),
+    category: z.string().trim().min(1).optional(),
+    sub: z.string().trim().min(1).optional(),
+    workDone: textField(4000).pipe(z.string().min(1)),
+    parts: z.array(z.string().uuid()).max(50).default([]),
+    photos: photosField,
     cost: z.coerce.number().nonnegative().default(0),
-    deviceTested: z.string().min(1),
+    deviceTested: textField(200).pipe(z.string().min(1)),
     whatsappAt: whatsappAtSchema,
   })
   .superRefine((data, ctx) => {
-    if (!normalizeIssueList(data).length) {
+    if (!refsFromLegacyBody(data).length) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: 'At least one issue is required (issues[] or categoryId + subCategoryId)',
+        message: 'At least one issue is required (issues[] or category + sub / categoryId + subCategoryId)',
         path: ['issues'],
       })
     }
   })
 
 export const botDeleteSchema = z.object({
-  ticketId: z.string().min(1),
+  ticketId: z.string().trim().min(1).max(40),
 })
 
 export type BotRaiseBody = z.infer<typeof botRaiseSchema>
@@ -123,8 +141,7 @@ export type BotCloseBody = z.infer<typeof botCloseSchema>
 export type BotDeleteBody = z.infer<typeof botDeleteSchema>
 
 export async function botRaiseTicket(user: AuthUser, body: BotRaiseBody) {
-  const issueInputs = normalizeIssueList(body)
-  const resolvedIssues = await resolveIssuePairs(issueInputs)
+  const resolvedIssues = await resolveIssueRefs(refsFromLegacyBody(body))
   const primary = resolvedIssues[0]
 
   const deviceId = body.deviceId.trim()
@@ -222,11 +239,13 @@ export async function botUpdateTicket(user: AuthUser, body: BotUpdateBody) {
     throw new ApiError(403, 'Forbidden', 'FORBIDDEN')
   }
 
-  const foundInputs = normalizeIssueList(body)
-  const foundIssues = foundInputs.length ? await resolveIssuePairs(foundInputs) : null
+  const foundInputs = refsFromLegacyBody(body)
+  const foundIssues = foundInputs.length ? await resolveIssueRefs(foundInputs) : null
   const primaryFound = foundIssues?.[0] ?? null
-  const addInputs = normalizeIssueList({ issues: body.addIssues })
-  const newIssues = addInputs.length ? await resolveIssuePairs(addInputs) : []
+  const newIssues = body.addIssues.length ? await resolveIssueRefs(body.addIssues) : []
+  const mappedResolve = await mapResolveIssues(t.id, body.resolveIssues)
+  const resolveIssueIds = [...new Set([...body.resolveIssueIds, ...mappedResolve.issueIds])]
+  const resolveCategoryIds = [...new Set([...body.resolveCategoryIds, ...mappedResolve.categoryIds])]
 
   const { partsCost, snapshots } = await resolvePartsCost(body.parts)
   const eventCost = visitEventCost(body.cost, partsCost)
@@ -293,7 +312,7 @@ export async function botUpdateTicket(user: AuthUser, body: BotUpdateBody) {
       const resolved = await resolveIssueSelection(
         client,
         t.id,
-        { issueIds: body.resolveIssueIds, categoryIds: body.resolveCategoryIds },
+        { issueIds: resolveIssueIds, categoryIds: resolveCategoryIds },
         resolveCtx,
       )
       if (body.closeTicket) {
@@ -355,7 +374,7 @@ export async function botCloseTicket(user: AuthUser, body: BotCloseBody) {
     throw new ApiError(400, 'Device must be tested before closing', 'NOT_TESTED')
   }
 
-  const closeIssues = await resolveIssuePairs(normalizeIssueList(body))
+  const closeIssues = await resolveIssueRefs(refsFromLegacyBody(body))
   const primaryClose = closeIssues[0]
 
   const ticket = await query(
@@ -444,4 +463,230 @@ export async function botDeleteTicket(ticketIdRaw: string) {
   })
 
   return { id: t.public_id, message: 'Ticket deleted' }
+}
+
+function displayStatus(status: string) {
+  return status === 'New' ? 'Open' : status
+}
+
+function listStatus(status: string, assigneeId: string | null) {
+  const s = displayStatus(status)
+  if (assigneeId && s === 'Open') return 'Under repair'
+  return s
+}
+
+function tabForStatus(status: string, assigneeId: string | null) {
+  if (status === 'Closed') return 'cls'
+  if ((status === 'Open' || status === 'New') && !assigneeId) return 'open'
+  return 'urp'
+}
+
+export async function botGetTicket(ticketIdRaw: string) {
+  const result = await query(
+    `SELECT t.*, d.public_id AS device_public_id, d.slot_id, d.slot_number, d.road_id,
+            r.name AS road_name, ru.full_name AS raised_by_name,
+            rc.name AS reported_cat, rs.name AS reported_sub,
+            fc.name AS found_cat, fs.name AS found_sub
+     FROM tickets t
+     JOIN devices d ON d.id = t.device_id
+     JOIN roads r ON r.id = d.road_id
+     LEFT JOIN users ru ON ru.id = t.raised_by_user_id
+     LEFT JOIN issue_categories rc ON rc.id = t.reported_category_id
+     LEFT JOIN issue_subcategories rs ON rs.id = t.reported_subcategory_id
+     LEFT JOIN issue_categories fc ON fc.id = t.found_category_id
+     LEFT JOIN issue_subcategories fs ON fs.id = t.found_subcategory_id
+     WHERE (t.public_id = $1 OR t.id::text = $1) AND t.deleted_at IS NULL`,
+    [ticketIdRaw.trim()],
+  )
+  if (!result.rowCount) throw new ApiError(404, 'Ticket not found', 'NOT_FOUND')
+  const t = result.rows[0]
+  const ticketIssueLists = await loadTicketIssues(t.id)
+  const events = await query(
+    `SELECT e.*, u.full_name AS actor_name, c.name AS cat_name, s.name AS sub_name
+     FROM ticket_events e
+     LEFT JOIN users u ON u.id = e.actor_user_id
+     LEFT JOIN issue_categories c ON c.id = e.category_id
+     LEFT JOIN issue_subcategories s ON s.id = e.subcategory_id
+     WHERE e.ticket_id = $1
+     ORDER BY e.created_at DESC`,
+    [t.id],
+  )
+  const daysOpen = Math.floor(
+    ((t.closed_at ? new Date(t.closed_at).getTime() : Date.now()) - new Date(t.raised_at).getTime()) /
+      86400000,
+  )
+  const resolvedByEvent = new Map<string, ReturnType<typeof mapIssueApi>>()
+  for (const issue of ticketIssueLists.reported) {
+    if (!issue.resolvedEventId) continue
+    const list = resolvedByEvent.get(issue.resolvedEventId) || []
+    list.push(...mapIssueApi([issue]))
+    resolvedByEvent.set(issue.resolvedEventId, list)
+  }
+  return {
+    header: {
+      id: t.public_id,
+      uuid: t.id,
+      deviceId: deviceDisplayId({ slot_id: t.slot_id, public_id: t.device_public_id }),
+      slotId: t.slot_id != null && t.slot_id !== '' ? Number(t.slot_id) : null,
+      road: t.road_name,
+      slot: t.slot_number,
+      status: displayStatus(t.status),
+      whatsappAt: t.whatsapp_at ?? null,
+      createdAt: t.created_at,
+      raisedAt: t.raised_at,
+      closedAt: t.closed_at,
+      raisedBy: t.raised_by_name,
+      daysOpen,
+    },
+    issuesReported: mapIssueApi(ticketIssueLists.reported),
+    issuesFound: mapIssueApi(ticketIssueLists.found),
+    openIssueCount: ticketIssueLists.reported.filter((i) => i.status === 'Open').length,
+    workHistory: events.rows.map((e) => ({
+      eventId: e.id,
+      when: e.created_at,
+      whatsappAt: e.whatsapp_at ?? null,
+      actor: e.actor_name,
+      title: e.title,
+      status: e.status_label,
+      eventType: e.event_type,
+      workDone: e.work_done || null,
+      photos: e.photos,
+      resolvedIssues: resolvedByEvent.get(e.id) || [],
+    })),
+  }
+}
+
+export async function botListTickets(filters: {
+  tab?: 'open' | 'urp' | 'cls'
+  q?: string
+  device?: string
+  page: number
+  limit: number
+}) {
+  const params: unknown[] = []
+  const where = [`t.deleted_at IS NULL`]
+  if (filters.tab === 'open') {
+    where.push(`t.status IN ('Open', 'New') AND t.assignee_id IS NULL`)
+    where.push(
+      `NOT EXISTS (SELECT 1 FROM ticket_events e WHERE e.ticket_id = t.id AND e.event_type IN ('visit_open','visit_resolved','waiting_spare','reclassified'))`,
+    )
+  } else if (filters.tab === 'urp') {
+    where.push(`t.status <> 'Closed'`)
+    where.push(
+      `(t.assignee_id IS NOT NULL OR t.status IN ('Under repair', 'Waiting for spare')
+        OR EXISTS (SELECT 1 FROM ticket_events e WHERE e.ticket_id = t.id AND e.event_type IN ('visit_open','visit_resolved','waiting_spare','reclassified')))`,
+    )
+  } else if (filters.tab === 'cls') {
+    where.push(`t.status = 'Closed'`)
+  }
+  if (filters.q) {
+    params.push(`%${escapeIlike(filters.q)}%`)
+    where.push(
+      `(t.public_id ILIKE $${params.length} ESCAPE '!' OR d.slot_number ILIKE $${params.length} ESCAPE '!' OR r.name ILIKE $${params.length} ESCAPE '!')`,
+    )
+  }
+  if (filters.device) {
+    params.push(filters.device)
+    where.push(`(${deviceLookupWhere('d', params.length)})`)
+  }
+  const whereSql = `WHERE ${where.join(' AND ')}`
+  const fromSql = `FROM tickets t
+     JOIN devices d ON d.id = t.device_id
+     JOIN roads r ON r.id = d.road_id
+     LEFT JOIN users ru ON ru.id = t.raised_by_user_id`
+  const count = await query<{ n: number }>(`SELECT COUNT(*)::int AS n ${fromSql} ${whereSql}`, params)
+  const total = count.rows[0]?.n ?? 0
+  params.push(filters.limit, sqlOffset(filters.page, filters.limit))
+  const result = await query(
+    `SELECT t.public_id, t.id, t.status, t.assignee_id, t.raised_at, t.closed_at, t.whatsapp_at, t.created_at,
+            d.public_id AS device_public_id, d.slot_id, d.slot_number, r.name AS road_name, ru.full_name AS raised_by_name
+     ${fromSql} ${whereSql}
+     ORDER BY t.raised_at DESC, t.public_id DESC
+     LIMIT $${params.length - 1} OFFSET $${params.length}`,
+    params,
+  )
+  const rows = result.rows.map((t) => {
+    const daysOpen = Math.floor(
+      ((t.closed_at ? new Date(t.closed_at).getTime() : Date.now()) - new Date(t.raised_at).getTime()) /
+        86400000,
+    )
+    const status = listStatus(t.status, t.assignee_id)
+    return {
+      id: t.public_id,
+      uuid: t.id,
+      deviceId: deviceDisplayId({ slot_id: t.slot_id, public_id: t.device_public_id }),
+      slotLabel: t.slot_number,
+      road: t.road_name,
+      status,
+      tab: tabForStatus(t.status, t.assignee_id),
+      raisedBy: t.raised_by_name,
+      raisedAt: t.raised_at,
+      whatsappAt: t.whatsapp_at,
+      createdAt: t.created_at,
+      closedAt: t.status === 'Closed' ? t.closed_at : null,
+      daysOpen,
+    }
+  })
+  return { rows, pagination: paginationMeta(filters.page, filters.limit, total) }
+}
+
+export async function botClosePreview(ticketIdRaw: string) {
+  const ticket = await query(
+    `SELECT t.id FROM tickets t
+     WHERE (t.public_id = $1 OR t.id::text = $1) AND t.deleted_at IS NULL`,
+    [ticketIdRaw.trim()],
+  )
+  if (!ticket.rowCount) throw new ApiError(404, 'Ticket not found', 'NOT_FOUND')
+  const events = await query(
+    `SELECT created_at, work_done, title, cost FROM ticket_events
+     WHERE ticket_id = $1 AND cost IS NOT NULL
+     ORDER BY created_at`,
+    [ticket.rows[0].id],
+  )
+  const rows = events.rows.map((e) => ({
+    date: e.created_at,
+    work: e.work_done || e.title,
+    cost: Number(e.cost || 0),
+  }))
+  return { rows, total: rows.reduce((s, r) => s + r.cost, 0) }
+}
+
+export async function botAttachEventPhotos(
+  ticketIdRaw: string,
+  eventId: string,
+  photos: string[],
+  kind: 'raised' | 'update',
+  userId: string,
+) {
+  const ticket = await query(
+    `SELECT t.* FROM tickets t
+     WHERE (t.public_id = $1 OR t.id::text = $1) AND t.deleted_at IS NULL`,
+    [ticketIdRaw.trim()],
+  )
+  if (!ticket.rowCount) throw new ApiError(404, 'Ticket not found', 'NOT_FOUND')
+  const t = ticket.rows[0]
+  const event = await query(
+    `SELECT id, photos, event_type, status_label, actor_user_id FROM ticket_events
+     WHERE id = $1 AND ticket_id = $2`,
+    [eventId, t.id],
+  )
+  if (!event.rowCount) throw new ApiError(404, 'Event not found', 'NOT_FOUND')
+  const ev = event.rows[0]
+  if (kind === 'raised' && ev.event_type !== 'raised') {
+    throw new ApiError(400, 'Event is not a raised event', 'VALIDATION_ERROR')
+  }
+  if (ev.actor_user_id && ev.actor_user_id !== userId) {
+    throw new ApiError(403, 'Only the user who added this entry can attach photos to it', 'FORBIDDEN')
+  }
+  const isOwnClosing = ev.status_label === 'Closed' && ev.actor_user_id === userId
+  if (t.status === 'Closed' && !isOwnClosing && kind === 'update') {
+    throw new ApiError(409, 'Ticket is closed', 'CLOSED')
+  }
+  if (t.status === 'Closed' && kind === 'raised') {
+    throw new ApiError(409, 'Ticket is closed', 'CLOSED')
+  }
+  const existing = Array.isArray(ev.photos) ? ev.photos : []
+  const next = [...existing, ...normalizePhotoRefs(photos)]
+  await query(`UPDATE ticket_events SET photos = $2::jsonb WHERE id = $1`, [eventId, JSON.stringify(next)])
+  return { eventId, photos: next }
 }

@@ -2,19 +2,23 @@ import { Router, type NextFunction, type Response } from 'express'
 import jwt from 'jsonwebtoken'
 import { z } from 'zod'
 import { ApiError, handleApiError, isUniqueViolation } from '../lib/api-error.js'
-import { ok } from '../lib/respond.js'
+import { created, ok } from '../lib/respond.js'
 import { query } from '../db/pool.js'
 import {
   isEmailIdentifier,
   normalizeEmail,
   normalizeMobile,
+  BOT_TOKEN_AUD,
   BOT_TOKEN_EXPIRES_IN,
+  botClientFingerprint,
+  dummyPasswordCheck,
   signAccessToken,
   verifyPassword,
 } from '../lib/auth.js'
 import {
   authorize,
   loadAuthUser,
+  logoutCurrentToken,
   requireAuth,
   type AuthUser,
   type AuthedRequest,
@@ -22,16 +26,22 @@ import {
 import { BOT_ROLE_NAME } from '../lib/bot-account.js'
 import { buildShareActivityReport } from '../lib/bot-activity-report.js'
 import {
+  botAttachEventPhotos,
+  botClosePreview,
   botCloseSchema,
   botCloseTicket,
   botDeleteSchema,
   botDeleteTicket,
+  botGetTicket,
+  botListTickets,
   botRaiseSchema,
   botRaiseTicket,
   botUpdateSchema,
   botUpdateTicket,
 } from '../lib/bot-tickets.js'
 import { reportRangeQuerySchema } from '../lib/report-range.js'
+import { limitSchema, pageSchema } from '../lib/pagination.js'
+import { upload } from '../middleware/upload.js'
 
 const router = Router()
 const MAX_BATCH = 50
@@ -153,6 +163,7 @@ router.post('/login', async (req, res) => {
       [identifier],
     )
     if (!userResult.rowCount) {
+      await dummyPasswordCheck(password)
       throw new ApiError(401, 'Invalid credentials', 'INVALID_CREDENTIALS')
     }
 
@@ -173,6 +184,10 @@ router.post('/login', async (req, res) => {
       undefined,
       user.password_version,
       BOT_TOKEN_EXPIRES_IN,
+      {
+        audience: BOT_TOKEN_AUD,
+        fingerprint: botClientFingerprint(req.headers['user-agent']),
+      },
     )
     const decoded = jwt.decode(token) as { exp: number }
     const authUser = await loadAuthUser(user.id, jti, decoded.exp, user.password_version)
@@ -197,6 +212,15 @@ router.post('/login', async (req, res) => {
 
 router.use(requireAuth, requireBot)
 
+router.post('/logout', async (req: AuthedRequest, res) => {
+  try {
+    await logoutCurrentToken(req.user!)
+    return ok(res, { revoked: true }, 'Logged out')
+  } catch (error) {
+    return handleApiError(res, error)
+  }
+})
+
 router.get('/issues', authorize('Issue master', 'v'), async (_req, res) => {
   try {
     const cats = await query(
@@ -205,20 +229,142 @@ router.get('/issues', authorize('Issue master', 'v'), async (_req, res) => {
     const subs = await query(
       `SELECT id, category_id, name, severity FROM issue_subcategories WHERE active = TRUE ORDER BY name`,
     )
-    return ok(
-      res,
-      cats.rows.map((c) => ({
-        id: c.id,
-        name: c.name,
-        subs: subs.rows
-          .filter((s) => s.category_id === c.id)
-          .map((s) => ({ id: s.id, name: s.name, severity: s.severity })),
+    const categories = cats.rows.map((c) => {
+      const subIssues = subs.rows
+        .filter((s) => s.category_id === c.id)
+        .map((s) => ({ id: s.id, name: s.name, severity: s.severity }))
+      return { id: c.id, name: c.name, subIssues, subs: subIssues }
+    })
+    const issues = categories.flatMap((c) =>
+      c.subIssues.map((s) => ({
+        categoryId: c.id,
+        category: c.name,
+        subCategoryId: s.id,
+        sub: s.name,
+        severity: s.severity,
       })),
+    )
+    return ok(res, { categories, issues })
+  } catch (error) {
+    return handleApiError(res, error)
+  }
+})
+
+router.get('/parts', authorize('Update ticket', 'v'), async (_req, res) => {
+  try {
+    const result = await query(
+      `SELECT id, name, amount::float8 AS amount FROM parts WHERE active = TRUE ORDER BY name`,
+    )
+    return ok(res, result.rows)
+  } catch (error) {
+    return handleApiError(res, error)
+  }
+})
+
+router.post('/uploads', upload.single('file'), async (req: AuthedRequest, res) => {
+  try {
+    if (!req.file) throw new ApiError(400, 'file is required', 'VALIDATION_ERROR')
+    return created(
+      res,
+      {
+        id: req.file.filename,
+        url: `/uploads/${req.file.filename}`,
+        originalName: req.file.originalname.replace(/[/\\]/g, '').slice(0, 180),
+        size: req.file.size,
+      },
+      'Uploaded',
     )
   } catch (error) {
     return handleApiError(res, error)
   }
 })
+
+router.get('/tickets', authorize('All tickets', 'v'), async (req: AuthedRequest, res) => {
+  try {
+    const filters = z
+      .object({
+        tab: z.enum(['open', 'urp', 'cls']).optional(),
+        q: z.string().max(100).optional(),
+        device: z.string().trim().max(64).optional(),
+        page: pageSchema,
+        limit: limitSchema,
+      })
+      .parse(req.query)
+    return ok(res, await botListTickets(filters))
+  } catch (error) {
+    return handleApiError(res, error)
+  }
+})
+
+router.get(
+  '/tickets/:ticketId/close-preview',
+  authorize('Update ticket', 'x'),
+  async (req: AuthedRequest, res) => {
+    try {
+      return ok(res, await botClosePreview(String(req.params.ticketId)))
+    } catch (error) {
+      return handleApiError(res, error)
+    }
+  },
+)
+
+router.get('/tickets/:ticketId', authorize('All tickets', 'v'), async (req: AuthedRequest, res) => {
+  try {
+    return ok(res, await botGetTicket(String(req.params.ticketId)))
+  } catch (error) {
+    return handleApiError(res, error)
+  }
+})
+
+const photosSchema = z.object({
+  photos: z.array(z.string().min(1).max(180)).min(1).max(20),
+})
+
+router.patch(
+  '/tickets/:ticketId/raised/:eventId/photos',
+  authorize('Raise ticket', 'c'),
+  async (req: AuthedRequest, res) => {
+    try {
+      const body = photosSchema.parse(req.body)
+      return ok(
+        res,
+        await botAttachEventPhotos(
+          String(req.params.ticketId),
+          String(req.params.eventId),
+          body.photos,
+          'raised',
+          req.user!.id,
+        ),
+        'Photos attached',
+      )
+    } catch (error) {
+      return handleApiError(res, error)
+    }
+  },
+)
+
+router.patch(
+  '/tickets/:ticketId/updates/:eventId/photos',
+  authorize('Update ticket', 'e'),
+  async (req: AuthedRequest, res) => {
+    try {
+      const body = photosSchema.parse(req.body)
+      return ok(
+        res,
+        await botAttachEventPhotos(
+          String(req.params.ticketId),
+          String(req.params.eventId),
+          body.photos,
+          'update',
+          req.user!.id,
+        ),
+        'Photos attached',
+      )
+    } catch (error) {
+      return handleApiError(res, error)
+    }
+  },
+)
 
 router.post('/tickets', authorize('Raise ticket', 'c'), async (req: AuthedRequest, res) => {
   try {
@@ -301,8 +447,12 @@ const shareSchema = z
     date: z.string().optional(),
     from: z.string().optional(),
     to: z.string().optional(),
-    groupName: z.string().trim().min(1).optional(),
-    groupNumber: z.string().trim().min(1).optional(),
+    groupName: z.string().trim().min(1).max(80).optional(),
+    groupNumber: z
+      .string()
+      .trim()
+      .regex(/^\+?\d{8,15}$/, 'groupNumber must be 8–15 digits')
+      .optional(),
   })
   .refine((b) => Boolean(b.groupName || b.groupNumber), {
     message: 'Provide groupName or groupNumber',

@@ -24,7 +24,7 @@ async function call(path: string, init: RequestInit = {}) {
     headers: { 'Content-Type': 'application/json', ...(init.headers || {}) },
   })
   const body = await res.json().catch(() => ({}))
-  return { status: res.status, body }
+  return { status: res.status, body, headers: res.headers }
 }
 
 function post(path: string, auth: Auth | undefined, payload: unknown) {
@@ -64,9 +64,11 @@ async function botLogin(): Promise<Auth> {
   assert(login.body.data.expiresIn === '24h', `bot token TTL must be 24h, got ${login.body.data.expiresIn}`)
   const payload = JSON.parse(
     Buffer.from(String(login.body.data.token).split('.')[1], 'base64url').toString('utf8'),
-  ) as { exp: number; iat?: number }
+  ) as { exp: number; iat?: number; aud?: string | string[]; alg?: string }
   const ttlSec = payload.exp - (payload.iat || Math.floor(Date.now() / 1000))
   assert(ttlSec >= 23 * 3600 && ttlSec <= 25 * 3600, `bot JWT exp must be ~24h, got ${ttlSec}s`)
+  const aud = Array.isArray(payload.aud) ? payload.aud[0] : payload.aud
+  assert(aud === 'bot-api', `bot JWT aud must be bot-api, got ${String(aud)}`)
   return { Authorization: `Bearer ${login.body.data.token as string}` }
 }
 
@@ -96,20 +98,33 @@ async function main() {
   console.log('OK admin JWT cannot call /api/bot/tickets')
 
   const usersForbidden = await call('/api/users', { headers: bot })
-  assert(usersForbidden.status === 403, `bot must not list users, got ${brief(usersForbidden)}`)
-  console.log('OK bot cannot hit Users')
+  assert(usersForbidden.status === 401 || usersForbidden.status === 403, `bot must not list users, got ${brief(usersForbidden)}`)
+  const webTickets = await call('/api/tickets', { headers: bot })
+  assert(webTickets.status === 401, `bot JWT must not work on /api/tickets, got ${brief(webTickets)}`)
+  console.log('OK bot cannot hit Users or web ticket APIs')
 
   const issues = await call('/api/bot/issues', { headers: bot })
-  assert(issues.status === 200 && Array.isArray(issues.body.data) && issues.body.data[0]?.subs?.length, `bot issues failed: ${brief(issues)}`)
+  assert(issues.headers.get('x-content-type-options') === 'nosniff', 'nosniff header missing')
+  assert(String(issues.headers.get('cache-control') || '').includes('no-store'), 'no-store header missing')
+  assert(issues.headers.get('x-frame-options') === 'DENY', 'frame deny header missing')
+  const catalog = issues.body.data
+  const categories = Array.isArray(catalog) ? catalog : catalog?.categories
+  assert(issues.status === 200 && categories?.[0]?.subs?.length, `bot issues failed: ${brief(issues)}`)
+  assert(Array.isArray(catalog.issues) && catalog.issues.length, 'bot issues must include flat issues[]')
   const issue = {
-    categoryId: issues.body.data[0].id as string,
-    subCategoryId: issues.body.data[0].subs[0].id as string,
+    categoryId: categories[0].id as string,
+    subCategoryId: categories[0].subs[0].id as string,
   }
   const issueB = {
-    categoryId: issues.body.data[0].id as string,
-    subCategoryId: (issues.body.data[0].subs[1]?.id || issues.body.data[1]?.subs[0]?.id) as string,
+    categoryId: categories[0].id as string,
+    subCategoryId: (categories[0].subs[1]?.id || categories[1]?.subs[0]?.id) as string,
   }
   assert(issueB.subCategoryId, 'need a second issue sub-category')
+  const namedA = { category: categories[0].name as string, sub: categories[0].subs[0].name as string }
+  const namedB = {
+    category: (categories[0].subs[1] ? categories[0].name : categories[1].name) as string,
+    sub: (categories[0].subs[1]?.name || categories[1].subs[0].name) as string,
+  }
 
   const roads = await call('/api/roads', { headers: admin })
   const roadId = roads.body.data[0].id as string
@@ -151,6 +166,42 @@ async function main() {
   const ticket3 = batchRaise.body.data.results[2].data.id as string
   console.log('OK batch raise with partial failure')
 
+  const d4 = await newDevice()
+  const two = await post('/api/bot/tickets', bot, {
+    deviceId: d4,
+    issues: [namedA, namedB],
+    description: 'Bot two issues',
+  })
+  assert(two.status === 200 && two.body.data.results[0].data.issuesReported?.length === 2, `two-issue raise: ${brief(two)}`)
+  const ticket4 = two.body.data.results[0].data.id as string
+  const detail = await call(`/api/bot/tickets/${ticket4}`, { headers: bot })
+  assert(detail.status === 200 && detail.body.data.openIssueCount === 2, `GET ticket: ${brief(detail)}`)
+  const listed = await call('/api/bot/tickets?tab=open&limit=10', { headers: bot })
+  assert(listed.status === 200 && Array.isArray(listed.body.data.rows), `GET tickets: ${brief(listed)}`)
+  const parts = await call('/api/bot/parts', { headers: bot })
+  assert(parts.status === 200 && Array.isArray(parts.body.data), `GET parts: ${brief(parts)}`)
+  console.log('OK GET issues, ticket, list, parts')
+
+  const partial = await post('/api/bot/tickets/updates', bot, {
+    ticketId: ticket4,
+    updateType: 'Site visit — resolved',
+    resolveIssues: [namedA],
+    workDone: '<script>alert(1)</script><img src=x onerror=alert(1)>Resolved one of two issues',
+  })
+  const partialData = partial.body.data.results[0].data
+  assert(partial.status === 200 && partialData.openIssueCount === 1, `partial resolve: ${brief(partial)}`)
+  assert(partialData.status !== 'Closed', 'partial resolve must leave ticket open')
+  const after = await call(`/api/bot/tickets/${ticket4}`, { headers: bot })
+  assert(after.body.data.openIssueCount === 1, `openIssueCount after partial: ${brief(after)}`)
+  const stillOpen = (after.body.data.issuesReported || []).filter((i: { status?: string }) => i.status === 'Open')
+  assert(stillOpen.length === 1, 'one reported issue must remain Open')
+  const historyText = JSON.stringify(after.body.data.workHistory || [])
+  assert(!historyText.toLowerCase().includes('<script') && !historyText.toLowerCase().includes('onerror'), 'stored update must not keep HTML/JS')
+  assert(historyText.includes('Resolved one of two issues'), 'sanitized workDone must keep the plain text')
+  const sqli = await call(`/api/bot/tickets?q=${encodeURIComponent(`'; DROP TABLE tickets;--`)}`, { headers: bot })
+  assert(sqli.status === 200, `search must not fail on special characters: ${brief(sqli)}`)
+  console.log('OK resolve one of two issues without closing')
+
   const upd = await post('/api/bot/tickets/updates', bot, {
     ticketId: ticket1,
     updateType: 'Remote check',
@@ -185,8 +236,16 @@ async function main() {
   assert(batchClose.body.data.results[1].error?.code === 'CLOSED', `second close should be CLOSED, got ${brief(batchClose)}`)
   console.log('OK single and batch close')
 
-  const del = await post('/api/bot/tickets/delete', bot, { tickets: [{ ticketId: ticket3 }, { ticketId: ticket3 }] })
-  assert(del.status === 207 && del.body.data.results[0].success === true && del.body.data.results[1].success === false, `delete batch: ${brief(del)}`)
+  const del = await post('/api/bot/tickets/delete', bot, {
+    tickets: [{ ticketId: ticket3 }, { ticketId: ticket3 }, { ticketId: ticket4 }],
+  })
+  assert(
+    del.status === 207 &&
+      del.body.data.results[0].success === true &&
+      del.body.data.results[1].success === false &&
+      del.body.data.results[2].success === true,
+    `delete batch: ${brief(del)}`,
+  )
   console.log('OK batch delete')
 
   const noGroup = await post('/api/bot/reports/share-activity', bot, { date: todayIst() })
@@ -220,6 +279,12 @@ async function main() {
   assert(multi.body.data.details && Array.isArray(multi.body.data.details.raised), 'multi-day must include details')
   assert(String(multi.body.data.text).includes('TICKETS RAISED'), 'multi-day text must list tickets')
   console.log('OK multi-day share includes detailed ticket lists')
+
+  const logout = await post('/api/bot/logout', bot, {})
+  assert(logout.status === 200, `logout failed: ${brief(logout)}`)
+  const afterLogout = await call('/api/bot/issues', { headers: bot })
+  assert(afterLogout.status === 401, `revoked bot token must fail, got ${brief(afterLogout)}`)
+  console.log('OK bot logout revokes the token')
 
   console.log('\nBot API verification passed')
 }
