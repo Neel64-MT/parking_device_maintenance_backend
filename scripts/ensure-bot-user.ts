@@ -1,6 +1,9 @@
 /**
  * Upsert the Bot role (from DEFAULT_ROLE_PERMS) and the WhatsApp Bot user.
  * Safe to run on a live database. Run: npm run db:ensure-bot
+ *
+ * This script never reads, updates, or deletes tickets, devices, or events.
+ * Do not confuse it with `npm run db:seed` / `db:setup`, which TRUNCATE tickets.
  */
 import 'dotenv/config'
 import { closeDb, query } from '../src/db/pool.js'
@@ -84,9 +87,14 @@ async function ensureBotUser(roleId: string) {
 }
 
 async function main() {
+  const before = await query<{ n: number }>('SELECT COUNT(*)::int AS n FROM tickets')
   const roleId = await ensureBotRole()
   const userId = await ensureBotUser(roleId)
-  console.log(`Bot role and user ready (${userId})`)
+  const after = await query<{ n: number }>('SELECT COUNT(*)::int AS n FROM tickets')
+  if (before.rows[0].n !== after.rows[0].n) {
+    throw new Error('Ticket count changed; aborting (ensure-bot must not touch tickets)')
+  }
+  console.log(`Bot role and user ready (${userId}). Tickets unchanged (${after.rows[0].n}).`)
   await closeDb()
 }
 
