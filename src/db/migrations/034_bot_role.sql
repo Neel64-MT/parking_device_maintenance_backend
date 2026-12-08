@@ -1,7 +1,7 @@
--- Bot role: API-only WhatsApp bot (raise/update/close/delete tickets, read reports).
+-- Bot role: API-only WhatsApp bot (raise/update/close tickets, read reports). Cannot delete.
 INSERT INTO roles (name, scope, note)
 SELECT 'Bot', 'all_roads',
-  'API-only WhatsApp bot: raise, update, close and delete tickets city-wide; read activity reports. Not field staff.'
+  'API-only WhatsApp bot: raise, update and close tickets city-wide; read activity reports. Cannot delete. Not field staff.'
 WHERE NOT EXISTS (SELECT 1 FROM roles WHERE name = 'Bot');
 
 INSERT INTO role_permissions (role_id, screen, can_view, can_create, can_edit, can_assign, can_close, can_delete)
@@ -13,7 +13,7 @@ CROSS JOIN (
     ('Slot View', FALSE, FALSE, FALSE, FALSE, FALSE, FALSE),
     ('Raise ticket', TRUE, TRUE, FALSE, FALSE, FALSE, FALSE),
     ('Update ticket', TRUE, TRUE, TRUE, FALSE, TRUE, FALSE),
-    ('All tickets', TRUE, FALSE, FALSE, FALSE, FALSE, TRUE),
+    ('All tickets', TRUE, FALSE, FALSE, FALSE, FALSE, FALSE),
     ('Work report', FALSE, FALSE, FALSE, FALSE, FALSE, FALSE),
     ('Device list', TRUE, FALSE, FALSE, FALSE, FALSE, FALSE),
     ('Add device', FALSE, FALSE, FALSE, FALSE, FALSE, FALSE),
