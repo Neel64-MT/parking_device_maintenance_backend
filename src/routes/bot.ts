@@ -30,8 +30,6 @@ import {
   botClosePreview,
   botCloseSchema,
   botCloseTicket,
-  botDeleteSchema,
-  botDeleteTicket,
   botGetTicket,
   botListTickets,
   botRaiseSchema,
@@ -45,6 +43,19 @@ import { upload } from '../middleware/upload.js'
 
 const router = Router()
 const MAX_BATCH = 50
+
+function rejectBotDeletes(req: AuthedRequest, res: Response, next: NextFunction) {
+  const path = String(req.path || '').toLowerCase()
+  if (req.method === 'DELETE' || /(^|\/)delete(\/|$)/.test(path)) {
+    return handleApiError(
+      res,
+      new ApiError(403, 'The bot cannot delete', 'DELETE_NOT_ALLOWED'),
+    )
+  }
+  next()
+}
+
+router.use(rejectBotDeletes)
 
 function toClientUser(u: AuthUser) {
   return {
@@ -423,23 +434,11 @@ router.post('/tickets/close', authorize('Update ticket', 'x'), async (req: Authe
   }
 })
 
-router.post('/tickets/delete', authorize('All tickets', 'd'), async (req: AuthedRequest, res) => {
-  try {
-    const items = parseBatchItems(req.body)
-    const results: BatchResult[] = []
-    for (let i = 0; i < items.length; i++) {
-      try {
-        const body = botDeleteSchema.parse(items[i])
-        const data = await botDeleteTicket(body.ticketId)
-        results.push({ index: i, success: true, data })
-      } catch (error) {
-        results.push({ index: i, success: false, error: itemError(error) })
-      }
-    }
-    return sendBatch(res, results)
-  } catch (error) {
-    return handleApiError(res, error)
-  }
+router.post('/tickets/delete', async (_req: AuthedRequest, res) => {
+  return handleApiError(
+    res,
+    new ApiError(403, 'The bot cannot delete tickets', 'DELETE_NOT_ALLOWED'),
+  )
 })
 
 const shareSchema = z

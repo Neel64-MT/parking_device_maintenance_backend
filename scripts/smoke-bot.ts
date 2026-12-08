@@ -236,17 +236,17 @@ async function main() {
   assert(batchClose.body.data.results[1].error?.code === 'CLOSED', `second close should be CLOSED, got ${brief(batchClose)}`)
   console.log('OK single and batch close')
 
-  const del = await post('/api/bot/tickets/delete', bot, {
-    tickets: [{ ticketId: ticket3 }, { ticketId: ticket3 }, { ticketId: ticket4 }],
-  })
+  const del = await post('/api/bot/tickets/delete', bot, { ticketId: ticket3 })
   assert(
-    del.status === 207 &&
-      del.body.data.results[0].success === true &&
-      del.body.data.results[1].success === false &&
-      del.body.data.results[2].success === true,
-    `delete batch: ${brief(del)}`,
+    del.status === 403 && del.body.code === 'DELETE_NOT_ALLOWED',
+    `bot must not delete tickets, got ${brief(del)}`,
   )
-  console.log('OK batch delete')
+  const delMethod = await call(`/api/bot/tickets/${ticket3}`, { method: 'DELETE', headers: bot })
+  assert(
+    delMethod.status === 403 && delMethod.body.code === 'DELETE_NOT_ALLOWED',
+    `bot DELETE method must be refused, got ${brief(delMethod)}`,
+  )
+  console.log('OK bot cannot delete')
 
   const noGroup = await post('/api/bot/reports/share-activity', bot, { date: todayIst() })
   assert(noGroup.status === 400, `share without group must 400, got ${brief(noGroup)}`)

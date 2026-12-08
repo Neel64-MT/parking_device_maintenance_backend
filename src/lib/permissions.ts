@@ -173,14 +173,14 @@ export const DEFAULT_ROLE_PERMS: Record<string, { note: string; scope: 'all_road
     },
   },
   Bot: {
-    note: 'API-only WhatsApp bot: raise, update, close and delete tickets city-wide; read activity reports. Not field staff.',
+    note: 'API-only WhatsApp bot: raise, update and close tickets city-wide; read activity reports. Cannot delete. Not field staff.',
     scope: 'all_roads',
     p: {
       Dashboard: 'v.....',
       'Slot View': '......',
       'Raise ticket': 'vc....',
       'Update ticket': 'vce.x.',
-      'All tickets': 'v....d',
+      'All tickets': 'v.....',
       'Work report': '......',
       'Device list': 'v.....',
       'Add device': '......',
