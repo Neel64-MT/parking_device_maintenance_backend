@@ -131,14 +131,9 @@ export const botCloseSchema = z
     }
   })
 
-export const botDeleteSchema = z.object({
-  ticketId: z.string().trim().min(1).max(40),
-})
-
 export type BotRaiseBody = z.infer<typeof botRaiseSchema>
 export type BotUpdateBody = z.infer<typeof botUpdateSchema>
 export type BotCloseBody = z.infer<typeof botCloseSchema>
-export type BotDeleteBody = z.infer<typeof botDeleteSchema>
 
 export async function botRaiseTicket(user: AuthUser, body: BotRaiseBody) {
   const resolvedIssues = await resolveIssueRefs(refsFromLegacyBody(body))
@@ -438,31 +433,6 @@ export async function botCloseTicket(user: AuthUser, body: BotCloseBody) {
     issuesFound: mapIssueApi(closeIssues),
     message: 'Ticket closed',
   }
-}
-
-export async function botDeleteTicket(ticketIdRaw: string) {
-  const ticketId = ticketIdRaw.trim()
-  const existing = await query<{ id: string; public_id: string }>(
-    `SELECT id, public_id FROM tickets
-     WHERE (public_id = $1 OR id::text = $1) AND deleted_at IS NULL`,
-    [ticketId],
-  )
-  if (!existing.rowCount) throw new ApiError(404, 'Ticket not found', 'NOT_FOUND')
-  const t = existing.rows[0]
-
-  await withTransaction(async (client) => {
-    await client.query(
-      `UPDATE tickets SET deleted_at = NOW(), updated_at = NOW() WHERE id = $1`,
-      [t.id],
-    )
-    await client.query(`UPDATE ticket_issues SET deleted_at = NOW() WHERE ticket_id = $1`, [t.id])
-    await client.query(
-      `DELETE FROM notifications WHERE related_entity_type = 'ticket' AND related_entity_id = $1`,
-      [t.id],
-    )
-  })
-
-  return { id: t.public_id, message: 'Ticket deleted' }
 }
 
 function displayStatus(status: string) {
