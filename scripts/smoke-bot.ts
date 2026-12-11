@@ -178,6 +178,11 @@ async function main() {
   assert(detail.status === 200 && detail.body.data.openIssueCount === 2, `GET ticket: ${brief(detail)}`)
   const listed = await call('/api/bot/tickets?tab=open&limit=10', { headers: bot })
   assert(listed.status === 200 && Array.isArray(listed.body.data.rows), `GET tickets: ${brief(listed)}`)
+  const tiles = listed.body.data.tiles as Array<{ value: string; label: string }> | undefined
+  assert(Array.isArray(tiles) && tiles[0]?.label === 'Total', `GET tickets tiles Total: ${brief(listed)}`)
+  const openN = Number(tiles.find((t) => t.label === 'Open, not attended')?.value)
+  const urN = Number(tiles.find((t) => t.label === 'Under repair')?.value)
+  assert(Number(tiles[0].value) === openN + urN, `Total tile must equal Open, not attended + Under repair: ${brief(listed)}`)
   const parts = await call('/api/bot/parts', { headers: bot })
   assert(parts.status === 200 && Array.isArray(parts.body.data), `GET parts: ${brief(parts)}`)
   console.log('OK GET issues, ticket, list, parts')
