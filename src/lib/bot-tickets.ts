@@ -526,6 +526,11 @@ export async function botGetTicket(ticketIdRaw: string) {
   }
 }
 
+/** Same card rules as GET /api/tickets tiles. Total = Open, not attended + Under repair. */
+const NOT_ATTENDED_SQL = `t.status IN ('Open', 'New') AND t.assignee_id IS NULL`
+const UNDER_REPAIR_STATUS_SQL = `(t.status = 'Under repair' OR (t.assignee_id IS NOT NULL AND t.status IN ('Open', 'New')))`
+const OVER_3_DAYS_SQL = `t.raised_at < NOW() - INTERVAL '3 days'`
+
 export async function botListTickets(filters: {
   tab?: 'open' | 'urp' | 'cls'
   q?: string
@@ -534,36 +539,56 @@ export async function botListTickets(filters: {
   limit: number
 }) {
   const params: unknown[] = []
-  const where = [`t.deleted_at IS NULL`]
-  if (filters.tab === 'open') {
-    where.push(`t.status IN ('Open', 'New') AND t.assignee_id IS NULL`)
-    where.push(
-      `NOT EXISTS (SELECT 1 FROM ticket_events e WHERE e.ticket_id = t.id AND e.event_type IN ('visit_open','visit_resolved','waiting_spare','reclassified'))`,
-    )
-  } else if (filters.tab === 'urp') {
-    where.push(`t.status <> 'Closed'`)
-    where.push(
-      `(t.assignee_id IS NOT NULL OR t.status IN ('Under repair', 'Waiting for spare')
-        OR EXISTS (SELECT 1 FROM ticket_events e WHERE e.ticket_id = t.id AND e.event_type IN ('visit_open','visit_resolved','waiting_spare','reclassified')))`,
-    )
-  } else if (filters.tab === 'cls') {
-    where.push(`t.status = 'Closed'`)
-  }
+  const baseWhere = [`t.deleted_at IS NULL`]
   if (filters.q) {
     params.push(`%${escapeIlike(filters.q)}%`)
-    where.push(
+    baseWhere.push(
       `(t.public_id ILIKE $${params.length} ESCAPE '!' OR d.slot_number ILIKE $${params.length} ESCAPE '!' OR r.name ILIKE $${params.length} ESCAPE '!')`,
     )
   }
   if (filters.device) {
     params.push(filters.device)
-    where.push(`(${deviceLookupWhere('d', params.length)})`)
+    baseWhere.push(`(${deviceLookupWhere('d', params.length)})`)
   }
-  const whereSql = `WHERE ${where.join(' AND ')}`
+  const pageWhere = [...baseWhere]
+  if (filters.tab === 'open') {
+    pageWhere.push(`t.status IN ('Open', 'New') AND t.assignee_id IS NULL`)
+    pageWhere.push(
+      `NOT EXISTS (SELECT 1 FROM ticket_events e WHERE e.ticket_id = t.id AND e.event_type IN ('visit_open','visit_resolved','waiting_spare','reclassified'))`,
+    )
+  } else if (filters.tab === 'urp') {
+    pageWhere.push(`t.status <> 'Closed'`)
+    pageWhere.push(
+      `(t.assignee_id IS NOT NULL OR t.status IN ('Under repair', 'Waiting for spare')
+        OR EXISTS (SELECT 1 FROM ticket_events e WHERE e.ticket_id = t.id AND e.event_type IN ('visit_open','visit_resolved','waiting_spare','reclassified')))`,
+    )
+  } else if (filters.tab === 'cls') {
+    pageWhere.push(`t.status = 'Closed'`)
+  }
+  const baseWhereSql = `WHERE ${baseWhere.join(' AND ')}`
+  const whereSql = `WHERE ${pageWhere.join(' AND ')}`
   const fromSql = `FROM tickets t
      JOIN devices d ON d.id = t.device_id
      JOIN roads r ON r.id = d.road_id
      LEFT JOIN users ru ON ru.id = t.raised_by_user_id`
+  const agg = await query<{
+    open_not_attended: number
+    under_repair: number
+    waiting_spare: number
+    open_over_3: number
+    tab_cls: number
+  }>(
+    `SELECT
+       COUNT(*) FILTER (WHERE ${NOT_ATTENDED_SQL})::int AS open_not_attended,
+       COUNT(*) FILTER (WHERE ${UNDER_REPAIR_STATUS_SQL})::int AS under_repair,
+       COUNT(*) FILTER (WHERE t.status = 'Waiting for spare')::int AS waiting_spare,
+       COUNT(*) FILTER (WHERE t.status <> 'Closed' AND ${OVER_3_DAYS_SQL})::int AS open_over_3,
+       COUNT(*) FILTER (WHERE t.status = 'Closed')::int AS tab_cls
+     ${fromSql}
+     ${baseWhereSql}`,
+    params,
+  )
+  const a = agg.rows[0]
   const count = await query<{ n: number }>(`SELECT COUNT(*)::int AS n ${fromSql} ${whereSql}`, params)
   const total = count.rows[0]?.n ?? 0
   params.push(filters.limit, sqlOffset(filters.page, filters.limit))
@@ -597,7 +622,21 @@ export async function botListTickets(filters: {
       daysOpen,
     }
   })
-  return { rows, pagination: paginationMeta(filters.page, filters.limit, total) }
+  return {
+    rows,
+    pagination: paginationMeta(filters.page, filters.limit, total),
+    tiles: [
+      {
+        value: String((a?.open_not_attended ?? 0) + (a?.under_repair ?? 0)),
+        label: 'Total',
+      },
+      { value: String(a?.open_not_attended ?? 0), label: 'Open, not attended', tone: 'bad' },
+      { value: String(a?.under_repair ?? 0), label: 'Under repair', tone: 'warn' },
+      { value: String(a?.waiting_spare ?? 0), label: 'Waiting for spare', tone: 'warn' },
+      { value: String(a?.open_over_3 ?? 0), label: 'Open over 3 days', tone: 'bad' },
+      { value: String(a?.tab_cls ?? 0), label: 'Closed', tone: 'ok' },
+    ],
+  }
 }
 
 export async function botClosePreview(ticketIdRaw: string) {
