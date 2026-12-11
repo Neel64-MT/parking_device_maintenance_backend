@@ -163,6 +163,8 @@ const ticketListJoins = `
 
 /** Open and not yet worked on (a historical assignee counts as worked on — see listStatus). */
 const NOT_ATTENDED_SQL = `t.status IN ('Open', 'New') AND t.assignee_id IS NULL`
+const UNDER_REPAIR_STATUS_SQL = `(t.status = 'Under repair' OR (t.assignee_id IS NOT NULL AND t.status IN ('Open', 'New')))`
+const OPEN_PLUS_UNDER_REPAIR_SQL = `((${NOT_ATTENDED_SQL}) OR ${UNDER_REPAIR_STATUS_SQL})`
 const UNDER_REPAIR_TAB_SQL = `t.status <> 'Closed' AND NOT (${NOT_ATTENDED_SQL})`
 const OVER_3_DAYS_SQL = `t.raised_at < NOW() - INTERVAL '3 days'`
 
@@ -220,10 +222,7 @@ router.get('/', authorize('All tickets', 'v'), async (req: AuthedRequest, res) =
     const agg = await query(
       `SELECT
          COUNT(*) FILTER (WHERE ${NOT_ATTENDED_SQL})::int AS open_not_attended,
-         COUNT(*) FILTER (
-           WHERE t.status = 'Under repair'
-              OR (t.assignee_id IS NOT NULL AND t.status IN ('Open', 'New'))
-         )::int AS under_repair,
+         COUNT(*) FILTER (WHERE ${UNDER_REPAIR_STATUS_SQL})::int AS under_repair,
          COUNT(*) FILTER (WHERE t.status = 'Waiting for spare')::int AS waiting_spare,
          COUNT(*) FILTER (WHERE t.status <> 'Closed' AND ${OVER_3_DAYS_SQL})::int AS open_over_3,
          COUNT(*) FILTER (WHERE ${NOT_ATTENDED_SQL} AND ${OVER_3_DAYS_SQL})::int AS over3_open,
@@ -239,7 +238,9 @@ router.get('/', authorize('All tickets', 'v'), async (req: AuthedRequest, res) =
 
     const pageWhere = [...baseWhere]
     const pageParams = [...baseParams]
-    if (filters.tab === 'open') {
+    if (filters.status === 'Total') {
+      pageWhere.push(OPEN_PLUS_UNDER_REPAIR_SQL)
+    } else if (filters.tab === 'open') {
       pageWhere.push(NOT_ATTENDED_SQL)
     } else if (filters.tab === 'urp') {
       pageWhere.push(UNDER_REPAIR_TAB_SQL)
@@ -250,14 +251,14 @@ router.get('/', authorize('All tickets', 'v'), async (req: AuthedRequest, res) =
       pageWhere.push(`t.status <> 'Closed' AND ${OVER_3_DAYS_SQL}`)
     }
     if (filters.status && filters.status !== 'All') {
-      if (filters.status === 'Open + under repair') {
+      if (filters.status === 'Total') {
+        /* Already applied as the page scope (Open, not attended + Under repair). */
+      } else if (filters.status === 'Open + under repair') {
         pageWhere.push(`t.status <> 'Closed'`)
       } else if (filters.status === 'Open, not attended') {
         pageWhere.push(NOT_ATTENDED_SQL)
       } else if (filters.status === 'Under repair') {
-        pageWhere.push(
-          `(t.status = 'Under repair' OR (t.assignee_id IS NOT NULL AND t.status IN ('Open', 'New')))`,
-        )
+        pageWhere.push(UNDER_REPAIR_STATUS_SQL)
       } else if (filters.status === 'Open') {
         pageWhere.push(NOT_ATTENDED_SQL)
       } else if (filters.status === 'Waiting for spare') {
@@ -394,6 +395,10 @@ router.get('/', authorize('All tickets', 'v'), async (req: AuthedRequest, res) =
       success: true,
       data: rows,
       tiles: [
+        {
+          value: String((a.open_not_attended ?? 0) + (a.under_repair ?? 0)),
+          label: 'Total',
+        },
         { value: String(a.open_not_attended), label: 'Open, not attended', tone: 'bad' },
         { value: String(a.under_repair), label: 'Under repair', tone: 'warn' },
         { value: String(a.waiting_spare), label: 'Waiting for spare', tone: 'warn' },
